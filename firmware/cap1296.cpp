@@ -10,11 +10,15 @@
 #define REG_CONF2           0x44  // Configuration 2
 #define REG_MAINCONTROL     0x00 // Main Control
 #define REG_INPUTSTATUS     0x03 // Sensor Input Status
+#define REG_CONFIG          0x20 // Configuration
+#define REG_RECALCONFIG     0x2F // Recalibration Configuration
+#define REG_NOISETHRESHOLD  0x38 // Sensor Input Noise Threshold
+#define REG_THRESHOLD1      0x30 // Sensor Input 1 Threshold
 
 void cap1296_init()
 {
-    // Set sensitivity multiplier to x4 and data scaling factor to x256
-    i2c_write_blocking(I2C_PORT, CAP1296_ADDR, (const uint8_t[2]){REG_SENSITIVITY, 0x5F}, 2, false);
+    // Set sensitivity multiplier to x2 and data scaling factor to x256.
+    i2c_write_blocking(I2C_PORT, CAP1296_ADDR, (const uint8_t[2]){REG_SENSITIVITY, 0x6F}, 2, false);
 
     // Monitor touch inputs CS1, CS2, CS3, CS4 and don't monitor touch inputs CS5, CS6 in the active state
     i2c_write_blocking(I2C_PORT, CAP1296_ADDR, (const uint8_t[2]){REG_INPUTEN, 0x0F}, 2, false);
@@ -30,6 +34,21 @@ void cap1296_init()
 
     // Set interrupts to trigger when a button is released and recalibrate a touch input if its base count is out of limit
     i2c_write_blocking(I2C_PORT, CAP1296_ADDR, (const uint8_t[2]){REG_CONF2, 0x40}, 2, false);
+
+    // Use per-input thresholds, recalibrate after 8 consecutive negative deltas, and recalibrate automatically every 64 cycles
+    i2c_write_blocking(I2C_PORT, CAP1296_ADDR, (const uint8_t[2]){REG_RECALCONFIG, 0x02}, 2, false);
+
+    // Enable the digital noise threshold
+    i2c_write_blocking(I2C_PORT, CAP1296_ADDR, (const uint8_t[2]){REG_CONFIG, 0x00}, 2, false);
+
+    // Set the noise threshold to 50% of each input's touch threshold
+    i2c_write_blocking(I2C_PORT, CAP1296_ADDR, (const uint8_t[2]){REG_NOISETHRESHOLD, 0x02}, 2, false);
+
+    // Touch thresholds per input
+    i2c_write_blocking(I2C_PORT, CAP1296_ADDR, (const uint8_t[2]){REG_THRESHOLD1 + 0, 45}, 2, false); // CW
+    i2c_write_blocking(I2C_PORT, CAP1296_ADDR, (const uint8_t[2]){REG_THRESHOLD1 + 1, 37}, 2, false); // ENABLE
+    i2c_write_blocking(I2C_PORT, CAP1296_ADDR, (const uint8_t[2]){REG_THRESHOLD1 + 2, 37}, 2, false); // LED
+    i2c_write_blocking(I2C_PORT, CAP1296_ADDR, (const uint8_t[2]){REG_THRESHOLD1 + 3, 45}, 2, false); // CCW
 }
 
 void cap1296_clear_int_bit_in_main_control_register()
