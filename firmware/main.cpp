@@ -22,7 +22,6 @@
 #include "pindefs.h"
 
 // #define DEBUG
-#define FIRMWARE_VER "0.1.0"
 
 // Hardware configuration stored separately from the firmware
 static device_config_t device_config;
@@ -79,7 +78,7 @@ static void print_report(context_t *ctx, int error){
     JsonDocument doc;
     doc["part_number"] = device_config.part_number;
     doc["board_rev"] = device_config.board_rev;
-    doc["firmware"] = FIRMWARE_VER;
+    doc["firmware"] = FIRMWARE_VERSION;
     doc["gear_ratio"] = device_config.gear_ratio;
     doc["enable"] = ctx->enable;
     doc["led"] = ctx->led;
