@@ -36,7 +36,7 @@ static device_config_t device_config;
 
 // ISR flag for capacitative touch detected
 volatile bool alert_flag = false;
-static void io_alert_irq_callback(unsigned int gpio, long unsigned int events)
+static void io_alert_irq_callback(unsigned int, long unsigned int)
 {
     alert_flag = true;
 }
@@ -132,6 +132,9 @@ static int queue_add_cmd_blocking(const context_t *ctx, const rotor_cmd_t *cmd)
             if (!ctx->enable)
                 rc |= ERROR_INVALID_TURN_REQ;
             break;
+
+        case rotor_cmd_tag::STOP:
+            break;
     }
 
     if (rc) return rc;
@@ -166,7 +169,7 @@ static int process_button_touches(context_t *ctx)
             }
             case CW_BUTTON_PRESS:
             {
-                rotor_cmd_t rotor_cmd = {.tag = rotor_cmd_tag::STOP};
+                rotor_cmd_t rotor_cmd = {.tag = rotor_cmd_tag::STOP, .value = {}};
                 rc |= queue_add_cmd_blocking(ctx, &rotor_cmd);
                 rotor_cmd = {.tag = rotor_cmd_tag::BUTTON_TURN, .value = {.turns = -BUTTON_HOLD_TURNS}};
                 rc |= queue_add_cmd_blocking(ctx, &rotor_cmd);
@@ -174,7 +177,7 @@ static int process_button_touches(context_t *ctx)
             }
             case CCW_BUTTON_PRESS:
             {
-                rotor_cmd_t rotor_cmd = {.tag = rotor_cmd_tag::STOP};
+                rotor_cmd_t rotor_cmd = {.tag = rotor_cmd_tag::STOP, .value = {}};
                 rc |= queue_add_cmd_blocking(ctx, &rotor_cmd);
                 rotor_cmd = {.tag = rotor_cmd_tag::BUTTON_TURN, .value = {.turns = BUTTON_HOLD_TURNS}};
                 rc |= queue_add_cmd_blocking(ctx, &rotor_cmd);
@@ -184,7 +187,7 @@ static int process_button_touches(context_t *ctx)
             {
                 if (ctx->last_sensor_input_status & (CW_BUTTON_PRESS | CCW_BUTTON_PRESS))
                 {
-                    rotor_cmd_t rotor_cmd = {.tag = rotor_cmd_tag::STOP};
+                    rotor_cmd_t rotor_cmd = {.tag = rotor_cmd_tag::STOP, .value = {}};
                     rc |= queue_add_cmd_blocking(ctx, &rotor_cmd);
                 }
                 break;

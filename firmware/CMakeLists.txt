@@ -117,7 +117,7 @@ target_include_directories(commutator PRIVATE
    accelstepper
 )
 
-target_sources(commutator PRIVATE
+set(FIRMWARE_SOURCES
         main.cpp
         ltc4425.cpp
         is32fl3193.cpp
@@ -125,9 +125,17 @@ target_sources(commutator PRIVATE
         rotor.cpp
         cap1296.cpp
         device_config.cpp
-        accelstepper/AccelStepper.cpp
         io.cpp
         )
+
+target_sources(commutator PRIVATE
+        ${FIRMWARE_SOURCES}
+        accelstepper/AccelStepper.cpp
+        )
+
+# Enable warnings for this project's sources, but not for the SDK or libraries
+set_source_files_properties(${FIRMWARE_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "-Wall;-Wextra")
 
 
 add_subdirectory(arduinojson)
@@ -135,5 +143,4 @@ add_subdirectory(arduinojson)
 # Produce UF2, BIN, map and disassembly files
 pico_add_extra_outputs(commutator)
 
-add_compile_options(-Wall -Wextra -Wpedantic)
 add_compile_definitions(PICO_XOSC_STARTUP_DELAY_MULTIPLIER=64)
