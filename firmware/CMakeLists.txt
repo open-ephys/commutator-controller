@@ -107,6 +107,8 @@ target_include_directories(commutator PRIVATE
 
 set(FIRMWARE_SOURCES
         main.cpp
+        message.cpp
+        motion.cpp
         ltc4425.cpp
         is32fl3193.cpp
         tmc2130.cpp

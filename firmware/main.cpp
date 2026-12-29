@@ -12,12 +12,13 @@
 #include "pico/stdlib.h"
 #include "pico/util/queue.h"
 
-#include "AccelStepper.h"
 #include "cap1296.h"
 #include "device_config.h"
 #include "io.h"
 #include "is32fl3193.h"
 #include "ltc4425.h"
+#include "message.h"
+#include "motion.h"
 #include "rotor.h"
 #include "pindefs.h"
 
@@ -33,6 +34,7 @@ static device_config_t device_config;
 #define MAX_GEAR_RATIO 100
 #define MAX_SERIAL_BUFFER_LENGTH 1024u
 #define BUTTON_HOLD_TURNS 200
+#define PROTOCOL_VERSION 1
 
 // ISR flag for capacitative touch detected
 volatile bool alert_flag = false;
@@ -41,25 +43,37 @@ static void io_alert_irq_callback(unsigned int, long unsigned int)
     alert_flag = true;
 }
 
+// State of a turn that is controlled by the CW and CCW buttons
+enum class button_turn_t {NONE, TURNING, STOPPING};
+
 struct context_t {
     bool enable = false;
     bool led = true;
     bool power_good = false;
     bool config_valid = false;
     uint8_t last_sensor_input_status = BUTTON_RELEASE;
+    button_turn_t button_turn = button_turn_t::NONE;
+    motion_t motion;
 };
 
-// Thread-safe queue and command types that are shared state between cores
+// Core 1 executes each command in the command queue and then puts the resulting
+// state of the rotor in the state queue
 queue_t rotor_cmd_queue;
+queue_t rotor_state_queue;
 
-enum class rotor_cmd_tag {ENABLE, TURN, BUTTON_TURN, STOP};
+enum class rotor_cmd_tag {GET_STATE, ENABLE, MOVE, BUTTON_MOVE, STOP};
 
 struct rotor_cmd_t {
     rotor_cmd_tag tag;
     union {
         bool enable;
-        double turns;
+        int64_t target;
     } value;
+};
+
+struct rotor_state_t {
+    int64_t position;
+    bool running;
 };
 
 // Errors
@@ -71,19 +85,50 @@ typedef enum {
     ERROR_NAN_TURN_COMMAND = 8,
     ERROR_REMOTE_INTERFACE_LOCKED = 16,
     ERROR_POWER_BAD = 32,
-    ERROR_INVALID_CONFIG = 64
+    ERROR_INVALID_CONFIG = 64,
+    ERROR_OUT_OF_RANGE = 128
 } commutator_error_t;
 
+static rotor_state_t rotor_execute(const rotor_cmd_t &cmd)
+{
+    rotor_state_t state;
+    queue_add_blocking(&rotor_cmd_queue, &cmd);
+    queue_remove_blocking(&rotor_state_queue, &state);
+    return state;
+}
+
+static rotor_state_t rotor_get_state()
+{
+    return rotor_execute({.tag = rotor_cmd_tag::GET_STATE, .value = {}});
+}
+
 static void print_report(context_t *ctx, int error){
+    double position = motion_position(&ctx->motion, rotor_get_state().position);
+
     JsonDocument doc;
     doc["part_number"] = device_config.part_number;
     doc["board_rev"] = device_config.board_rev;
     doc["firmware"] = FIRMWARE_VERSION;
     doc["gear_ratio"] = device_config.gear_ratio;
+    doc["protocol"] = PROTOCOL_VERSION;
     doc["enable"] = ctx->enable;
     doc["led"] = ctx->led;
     doc["charge_current"] = ltc4425_charge_current();
     doc["power_good"] = ltc4425_power_good();
+    doc["position"] = position;
+    doc["target"] = ctx->button_turn == button_turn_t::NONE ? ctx->motion.target : position;
+    doc["referenced"] = ctx->motion.referenced;
+    doc["position_lost"] = ctx->motion.position_lost;
+    doc["error"] = error;
+    serializeJson(doc, std::cout);
+    std::cout << std::endl;
+}
+
+static void print_reply(const std::string &id, int error)
+{
+    JsonDocument doc;
+    doc["id"] = serialized(id);
+    doc["accepted"] = error == ERROR_SUCCESS;
     doc["error"] = error;
     serializeJson(doc, std::cout);
     std::cout << std::endl;
@@ -91,56 +136,85 @@ static void print_report(context_t *ctx, int error){
 
 static inline bool remote_motor_control_available(const context_t *ctx)
 {
-    return ctx->last_sensor_input_status == BUTTON_RELEASE ||
-           ctx->last_sensor_input_status == LED_BUTTON_PRESS;
+    return ctx->button_turn == button_turn_t::NONE &&
+           (ctx->last_sensor_input_status == BUTTON_RELEASE ||
+            ctx->last_sensor_input_status == LED_BUTTON_PRESS);
 }
 
-static int queue_add_cmd_blocking(const context_t *ctx, const rotor_cmd_t *cmd)
+static int check_supply_and_config(const context_t *ctx)
 {
     int rc = ERROR_SUCCESS;
+    if (!ctx->power_good)
+        rc |= ERROR_POWER_BAD;
+    if (!ctx->config_valid)
+        rc |= ERROR_INVALID_CONFIG;
+    return rc;
+}
 
-    switch (cmd->tag)
+static int check_motion_allowed(const context_t *ctx)
+{
+    int rc = check_supply_and_config(ctx);
+    if (!ctx->enable)
+        rc |= ERROR_INVALID_TURN_REQ;
+    return rc;
+}
+
+static void set_motor_enable(context_t *ctx, bool enable)
+{
+    if (enable != ctx->enable)
     {
-        case rotor_cmd_tag::ENABLE:
-            if (!ctx->power_good)
-                rc |= ERROR_POWER_BAD;
-            if (!ctx->config_valid)
-                rc |= ERROR_INVALID_CONFIG;
-            break;
+        rotor_state_t state = rotor_execute({.tag = rotor_cmd_tag::ENABLE, .value = {.enable = enable}});
+        motion_hold(&ctx->motion, state.position);
+        ctx->button_turn = button_turn_t::NONE;
+        ctx->enable = enable;
 
-        case rotor_cmd_tag::BUTTON_TURN:
-
-            if (!ctx->power_good)
-                rc |= ERROR_POWER_BAD;
-            if (!ctx->config_valid)
-                rc |= ERROR_INVALID_CONFIG;
-            if (!ctx->enable)
-                rc |= ERROR_INVALID_TURN_REQ;
-            if (std::isnan(cmd->value.turns))
-                rc |= ERROR_NAN_TURN_COMMAND;
-            break;
-
-        case rotor_cmd_tag::TURN:
-            if (!ctx->power_good)
-                rc |= ERROR_POWER_BAD;
-            if (!ctx->config_valid)
-                rc |= ERROR_INVALID_CONFIG;
-            if (std::isnan(cmd->value.turns))
-                rc |= ERROR_NAN_TURN_COMMAND;
-            if (!remote_motor_control_available(ctx))
-                rc |= ERROR_REMOTE_INTERFACE_LOCKED;
-            if (!ctx->enable)
-                rc |= ERROR_INVALID_TURN_REQ;
-            break;
-
-        case rotor_cmd_tag::STOP:
-            break;
+        // The rotor can move when the motor is switched off or on
+        ctx->motion.position_lost = true;
     }
 
+    rgb_set_auto(ctx->enable, ctx->led);
+}
+
+static int request_motor_enable(context_t *ctx, bool enable)
+{
+    int rc = check_supply_and_config(ctx);
+    if (!rc) set_motor_enable(ctx, enable);
+    return rc;
+}
+
+static int start_button_turn(context_t *ctx, double turns)
+{
+    int rc = check_motion_allowed(ctx);
     if (rc) return rc;
 
-    queue_add_blocking(&rotor_cmd_queue, cmd);
+    int64_t steps = std::llround(turns * ctx->motion.steps_per_turn);
+    int64_t target = rotor_get_state().position + steps;
+    rotor_execute({.tag = rotor_cmd_tag::BUTTON_MOVE, .value = {.target = target}});
+    ctx->button_turn = button_turn_t::TURNING;
     return ERROR_SUCCESS;
+}
+
+static void stop_button_turn(context_t *ctx)
+{
+    if (ctx->button_turn == button_turn_t::TURNING)
+    {
+        rotor_execute({.tag = rotor_cmd_tag::STOP, .value = {}});
+        ctx->button_turn = button_turn_t::STOPPING;
+    }
+}
+
+// Return control to the host once the rotor has stopped after a button turn
+static void finish_button_turn(context_t *ctx)
+{
+    if (ctx->button_turn == button_turn_t::STOPPING)
+    {
+        rotor_state_t state = rotor_get_state();
+        if (!state.running)
+        {
+            motion_hold(&ctx->motion, state.position);
+            ctx->button_turn = button_turn_t::NONE;
+        }
+    }
 }
 
 static int process_button_touches(context_t *ctx)
@@ -152,6 +226,10 @@ static int process_button_touches(context_t *ctx)
         cap1296_clear_int_bit_in_main_control_register();
         uint8_t sensor_input_status = cap1296_read_sensor_input_status_register();
 
+        // Any change of the touched buttons ends a button turn
+        if (sensor_input_status != ctx->last_sensor_input_status)
+            stop_button_turn(ctx);
+
         switch (sensor_input_status)
         {
             case LED_BUTTON_PRESS:
@@ -159,39 +237,14 @@ static int process_button_touches(context_t *ctx)
                 rgb_set_auto(ctx->enable, ctx->led);
                 break;
             case ENABLE_BUTTON_PRESS:
-            {
-                bool temp = !ctx->enable;
-                rotor_cmd_t rotor_cmd = {.tag = rotor_cmd_tag::ENABLE, .value = {.enable = temp}};
-                rc |= queue_add_cmd_blocking(ctx, &rotor_cmd);
-                if (!rc) ctx->enable = temp;
-                rgb_set_auto(ctx->enable, ctx->led);
+                rc |= request_motor_enable(ctx, !ctx->enable);
                 break;
-            }
             case CW_BUTTON_PRESS:
-            {
-                rotor_cmd_t rotor_cmd = {.tag = rotor_cmd_tag::STOP, .value = {}};
-                rc |= queue_add_cmd_blocking(ctx, &rotor_cmd);
-                rotor_cmd = {.tag = rotor_cmd_tag::BUTTON_TURN, .value = {.turns = -BUTTON_HOLD_TURNS}};
-                rc |= queue_add_cmd_blocking(ctx, &rotor_cmd);
+                rc |= start_button_turn(ctx, -BUTTON_HOLD_TURNS);
                 break;
-            }
             case CCW_BUTTON_PRESS:
-            {
-                rotor_cmd_t rotor_cmd = {.tag = rotor_cmd_tag::STOP, .value = {}};
-                rc |= queue_add_cmd_blocking(ctx, &rotor_cmd);
-                rotor_cmd = {.tag = rotor_cmd_tag::BUTTON_TURN, .value = {.turns = BUTTON_HOLD_TURNS}};
-                rc |= queue_add_cmd_blocking(ctx, &rotor_cmd);
+                rc |= start_button_turn(ctx, BUTTON_HOLD_TURNS);
                 break;
-            }
-            case BUTTON_RELEASE:
-            {
-                if (ctx->last_sensor_input_status & (CW_BUTTON_PRESS | CCW_BUTTON_PRESS))
-                {
-                    rotor_cmd_t rotor_cmd = {.tag = rotor_cmd_tag::STOP, .value = {}};
-                    rc |= queue_add_cmd_blocking(ctx, &rotor_cmd);
-                }
-                break;
-            }
         }
 
         ctx->last_sensor_input_status = sensor_input_status;
@@ -205,53 +258,67 @@ static int process_button_touches(context_t *ctx)
     return rc;
 }
 
-static int parse_json_command(context_t *ctx, char *buffer)
+static int execute_motion_command(context_t *ctx, bool (*command)(motion_t *, double), double value)
 {
-    JsonDocument receive;
-    auto error = deserializeJson(receive, buffer);
-    if (error.code() != DeserializationError::Ok)
-    {
-        return ERROR_COMMAND_MALFORMED;
-    }
+    int rc = check_motion_allowed(ctx);
+    if (!remote_motor_control_available(ctx))
+        rc |= ERROR_REMOTE_INTERFACE_LOCKED;
+    if (std::isnan(value))
+        rc |= ERROR_NAN_TURN_COMMAND;
+    if (rc) return rc;
 
+    if (!command(&ctx->motion, value))
+        return ERROR_OUT_OF_RANGE;
+
+    rotor_execute({.tag = rotor_cmd_tag::MOVE, .value = {.target = motion_target_steps(&ctx->motion)}});
+    return ERROR_SUCCESS;
+}
+
+static int execute_command(context_t *ctx, const command_t *command)
+{
     int rc = ERROR_SUCCESS;
 
-    // Enable command
-    if (receive["enable"].is<bool>())
+    if (command->enable)
+        rc |= request_motor_enable(ctx, *command->enable);
+
+    if (command->led)
     {
-        bool temp = receive["enable"];
-        rotor_cmd_t rotor_cmd = {.tag = rotor_cmd_tag::ENABLE, .value = {.enable = temp}};
-        rc |= queue_add_cmd_blocking(ctx, &rotor_cmd);
-        if (!rc) ctx->enable = temp;
+        ctx->led = *command->led;
         rgb_set_auto(ctx->enable, ctx->led);
     }
 
-    // LED command
-    if (receive["led"].is<bool>())
-    {
-        ctx->led = receive["led"];
-        rgb_set_auto(ctx->enable, ctx->led);
-    }
+    if (command->reference)
+        rc |= execute_motion_command(ctx, motion_set_reference, *command->reference);
 
-    // Turn command, but don't let this command override current button presses
-    if (receive["turn"].is<double>())
-    {
-        rotor_cmd_t rotor_cmd = {.tag = rotor_cmd_tag::TURN, .value = {.turns = receive["turn"]}};
-        rc |= queue_add_cmd_blocking(ctx, &rotor_cmd);
-    }
+    if (command->turn)
+        rc |= execute_motion_command(ctx, motion_turn, *command->turn);
 
-    // Print command
-    if (receive["print"].is<JsonVariant>())
-    {
+    if (command->position)
+        rc |= execute_motion_command(ctx, motion_set_position, *command->position);
+
+    if (command->print)
         print_report(ctx, ctx->config_valid ? ERROR_SUCCESS : ERROR_INVALID_CONFIG);
-    }
-
-#ifdef DEBUG
-    serializeJson(receive, std::cout);
-    std::cout << std::endl;
-#endif
 
     return rc;
+}
+
+// Execute a JSON message. The result is sent as a reply if the message has an
+// id, and is returned otherwise.
+static int process_message(context_t *ctx, const char *text)
+{
+#ifdef DEBUG
+    printf("%s\n", text);
+#endif
+
+    message_t message;
+    int rc = message_parse(text, &message) ? execute_command(ctx, &message.command)
+                                           : ERROR_COMMAND_MALFORMED;
+
+    if (message.id.empty())
+        return rc;
+
+    print_reply(message.id, rc);
+    return ERROR_SUCCESS;
 }
 
 static int process_serial_input(context_t *ctx)
@@ -278,18 +345,18 @@ static int process_serial_input(context_t *ctx)
             serial_buffer[serial_buffer_index++] = c;
 
         }
-        else if (c == '}')
+        else if (c == '}' && serial_buffer_index > 0)
         {
             // continue downstairs with current buffer
             serial_buffer[serial_buffer_index] = c;
-            int rc = parse_json_command(ctx, serial_buffer);
+            int rc = process_message(ctx, serial_buffer);
 
             memset(serial_buffer, 0, serial_buffer_index + 1);
             serial_buffer_index = 0;
 
             return rc;
         }
-        else
+        else if (serial_buffer_index > 0)
         {
             serial_buffer[serial_buffer_index++] = c;
         }
@@ -301,44 +368,40 @@ static int process_serial_input(context_t *ctx)
 
 static void core1_entry()
 {
-    rotor_t rotor = {AccelStepper(AccelStepper::DRIVER, TMC2130_STEP, TMC2130_DIR), device_config.gear_ratio, 0.0};
+    rotor_t rotor = {AccelStepper(AccelStepper::DRIVER, TMC2130_STEP, TMC2130_DIR), 0, 0, false};
     rotor_cmd_t rotor_cmd;
     rotor_init(&rotor);
-    static bool await_stop = false;
-
-    rotor_enable(&rotor, false);
 
     while (true)
     {
-        if (!await_stop && queue_try_remove(&rotor_cmd_queue, &rotor_cmd))
+        if (queue_try_remove(&rotor_cmd_queue, &rotor_cmd))
         {
             switch (rotor_cmd.tag)
             {
+                case rotor_cmd_tag::GET_STATE:
+                    break;
                 case rotor_cmd_tag::ENABLE:
                     rotor_enable(&rotor, rotor_cmd.value.enable);
                     break;
-                case rotor_cmd_tag::TURN:
-                    rotor_set_nomimal_accel(&rotor);
-                    rotor_move(&rotor, rotor_cmd.value.turns);
+                case rotor_cmd_tag::MOVE:
+                    rotor_set_nominal_accel(&rotor);
+                    rotor_move_to(&rotor, rotor_cmd.value.target);
                     break;
-                case rotor_cmd_tag::BUTTON_TURN:
+                case rotor_cmd_tag::BUTTON_MOVE:
                     rotor_set_fast_accel(&rotor);
-                    rotor_move(&rotor, rotor_cmd.value.turns);
+                    rotor_move_to(&rotor, rotor_cmd.value.target);
                     break;
                 case rotor_cmd_tag::STOP:
                     rotor_set_fast_accel(&rotor);
                     rotor_stop(&rotor);
-                    await_stop = true;
                     break;
             }
+
+            rotor_state_t state = {.position = rotor_position(&rotor), .running = rotor_is_running(&rotor)};
+            queue_add_blocking(&rotor_state_queue, &state);
         }
 
-        // If the motor has completed its motion and is stopped, reset the internal position counter
-        if (!rotor_run(&rotor))
-        {
-            await_stop = false;
-            rotor_stop_and_reset(&rotor);
-        }
+        rotor_run(&rotor);
     }
 }
 
@@ -351,10 +414,7 @@ static int check_power(context_t *ctx)
     int rc = ERROR_SUCCESS;
     if (power_lost)
     {
-        ctx->enable = false;
-        rotor_cmd_t rotor_cmd = {.tag = rotor_cmd_tag::ENABLE, .value = {.enable = ctx->enable}};
-        queue_add_blocking(&rotor_cmd_queue, &rotor_cmd);
-        rgb_set_auto(ctx->enable, ctx->led);
+        set_motor_enable(ctx, false);
         rgb_set_breathing(true);
         rc |= ERROR_POWER_BAD;
     }
@@ -381,7 +441,10 @@ int main()
     double gear_ratio = std::fabs(device_config.gear_ratio);
     ctx.config_valid = gear_ratio > 0.0 && gear_ratio <= MAX_GEAR_RATIO;
 
-    queue_init(&rotor_cmd_queue, sizeof(rotor_cmd_t), 32);
+    motion_init(&ctx.motion, USTEPS_PER_REV * device_config.gear_ratio);
+
+    queue_init(&rotor_cmd_queue, sizeof(rotor_cmd_t), 1);
+    queue_init(&rotor_state_queue, sizeof(rotor_state_t), 1);
 
     // Initialize chips
     io_init();
@@ -408,6 +471,7 @@ int main()
         int rc = ERROR_SUCCESS;
 
         rc |= process_button_touches(&ctx);
+        finish_button_turn(&ctx);
         rc |= process_serial_input(&ctx);
         rc |= check_power(&ctx);
 
