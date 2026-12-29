@@ -1,54 +1,160 @@
 # Commutator Controller Firmware
 
-Firmware for the RP2040-based Open Ephys Commutator Controller. 
+Firmware for the RP2040-based Open Ephys Commutator Controller.
 
-For the commutator to function, the controller must be flashed with board_rev
-and gear_ratio values in addition to the firmware. This allows users to update
-the firmware while persisting gear ratio and hardware revision information.
+The controller drives the motor in multiple commutator models designed and
+produced by Open Ephys. All of these models use the same firmware. The details
+that differ between them, such as the part number and gear ratio, are stored
+separately in the [device configuration](#device-configuration).
 
-`flash-utility.ps1` (run via `flash-utility.cmd`) allows flashing a firmware
-image as well as the hardware configuration in one step for use during
-production. This document describes how to use it.
+> [!IMPORTANT]
+> The motor cannot be enabled until the device configuration has been written.
+> Firmware older than 0.2.0 does not use it, so **writing the configuration is a
+> required step when updating from an older version**. Later updates keep it.
 
-## Build Firmware
+## Loading
 
-1. Run `git submodule update --init --recursive` to download the necessary
-   submodules. 
-2. Follow the [Pico Getting Started Guide](https://pip-assets.raspberrypi.com/categories/610-raspberry-pi-pico/documents/RP-008276-DS-2-getting-started-with-pico.pdf)
-   to build the firmware. 
+Get `commutator.uf2` from the [releases
+page](https://github.com/open-ephys/commutator-controller/releases) or from a
+[build](#building). For a new controller, or when updating from firmware older
+than 0.2.0, also create the [device configuration](#device-configuration). Then
+load the files using one of the two methods below. Neither requires opening the
+enclosure.
 
-The build process produces `build/commutator.elf`. `flash-utility.ps1` takes
-this file's path as input.
+### Using picotool
 
-The board definition (`boards/commutator.h`) declares one flash sector less
-than the physical chip, so the linker itself refuses to link a firmware image
-that would overwrite the reserved configuration sector described below (a
-build failure, `region 'FLASH' overflowed`).
+This method can be automated and verifies what it writes. It requires
+[picotool](https://github.com/raspberrypi/picotool/releases) and, on Windows, a
+[driver](#windows-driver).
 
-## Flash Firmware and Hardware Configuration
+1. Connect the controller over USB and start its bootloader:
 
-Requires [`picotool`](https://github.com/raspberrypi/picotool) **2.1.0 or
-later** on your `PATH`. Earlier versions of picotool can't parse this firmware's
-custom `binary_info` and fail with a cryptic `Hmm uncaught not mapped` error.
-`flash-utility.ps1` checks the version itself and fails with a clear message
-before touching the device.
+   ```
+   picotool reboot -f -u
+   ```
 
-```powershell
-.\flash-utility.cmd <FIRMWARE> <BOARD_REV> <GEAR_RATIO>
+2. Wait about two seconds for the computer to detect the bootloader, then load
+   the firmware:
+
+   ```
+   picotool load -v commutator.uf2
+   ```
+
+3. If the device configuration is needed, load it:
+
+   ```
+   picotool load -v config.json -t bin -o 0x101FF000
+   ```
+
+4. Start the firmware:
+
+   ```
+   picotool reboot
+   ```
+
+5. [Check the result](#checking-the-result).
+
+#### Windows driver
+
+On Windows, picotool needs the WinUSB driver to communicate with the bootloader.
+Install it once on each computer:
+
+1. Start the bootloader with `picotool reboot -f -u`.
+2. Open [Zadig](https://zadig.akeo.ie) and select `Options > List All Devices`.
+3. Select `RP2 Boot (Interface 1)`, choose `WinUSB`, and install the driver. Do
+   not change the driver of any other device or interface.
+
+### Copying files
+
+This method does not require any software or drivers.
+
+1. Connect the controller over USB and press its reset button twice in quick
+   succession. A drive named `RPI-RP2` appears.
+2. Copy `commutator.uf2` to the drive. The controller restarts by itself and the
+   drive disappears.
+3. If the device configuration is needed, press the reset button twice again and
+   copy [`config.uf2`](#converting-to-uf2) to the drive.
+4. [Check the result](#checking-the-result).
+
+Firmware from the Revision G release and earlier does not respond to a double
+press of the reset button. If the drive does not appear, open the controller's
+serial port at 1200 baud, which also starts the bootloader.
+
+### Checking the result
+
+Send `{"print": true}` over the controller's serial port and check the reported
+`firmware`, `part_number`, `board_rev`, and `gear_ratio`. An `error` of 64 means
+that the gear ratio is missing or invalid.
+
+## Device configuration
+
+The device configuration is a text file containing a JSON object:
+
+```json
+{"part_number": "OEPS-7758", "board_rev": "J", "gear_ratio": 2.0}
 ```
 
-Example:
+| Field | Meaning |
+|---|---|
+| `part_number` | Part number of the complete commutator, up to 31 characters |
+| `board_rev` | Revision of the controller PCB, up to 7 characters |
+| `gear_ratio` | Motor turns per commutator turn, as a number without quotes |
 
-```powershell
-.\flash-utility.cmd build\commutator.elf J 2.0
+The gear ratio can be up to 100. Use a negative value if the motor and the
+commutator turn in opposite directions. It cannot be zero.
+
+Save the file as `config.json`, in plain ASCII or in UTF-8 without a byte order
+mark. It must be smaller than 4 KiB.
+
+The configuration is stored in the 4 KiB flash sector at `0x101FF000`, which
+firmware images never include. Erasing the whole flash removes it.
+
+### Converting to UF2
+
+Loading the configuration by [copying files](#copying-files) requires a UF2
+file. Use picotool to create it. The controller does not need to be connected,
+and no driver is needed:
+
+```
+picotool uf2 convert config.json -t bin config.uf2 -o 0x101FF000 --family rp2040
 ```
 
-`board_rev` is a single character. `gear_ratio` directly drives motor movement,
-so the firmware enforces it must be greater than 0 and less than or equal to
-100. An out-of-range value boots, but it reports the error over serial and
-refuses to enable the motor.
+## Building
 
-After writing, the script reads the config sector directly back off the device
-(via `picotool save`) and compares it byte-for-byte against what was intended,
-while still in BOOTSEL mode. Success means that the correct bytes were written
-to flash.
+1. Run `git submodule update --init --recursive` to download the submodules.
+2. Follow the [Pico Getting Started
+   Guide](https://pip-assets.raspberrypi.com/categories/610-raspberry-pi-pico/documents/RP-008276-DS-2-getting-started-with-pico.pdf)
+   to install the Pico SDK 2.1.0 and build the firmware.
+
+The result is `build/commutator.uf2`. If the build reports that the firmware
+could overlap the device configuration, delete the `build` directory and
+configure again.
+
+## Version
+
+The version comes from git: CMake runs
+`git describe --tags --match "fw-v*" --dirty` when it configures the build.
+
+- A build of a tagged commit, for example `fw-v0.2.0`, gets version `0.2.0`.
+- A later commit gets git's suffix, for example `0.2.0-3-gabc1234`, and
+  `-dirty` when there are uncommitted changes.
+- A commit with no `fw-v` tag in its history gets `0.0.0` and the commit, for
+  example `0.0.0-gabc1234`.
+- Without git, for example from a zip download, the version is
+  `0.0.0-unknown`.
+
+CMake configures again by itself after a commit or a checkout, but not after a
+new tag or a change to the working tree.
+
+## Releases
+
+To release the firmware, push an annotated `fw-vMAJOR.MINOR.PATCH` tag. Its
+message becomes the release notes:
+
+```
+git tag -a fw-v0.2.0 -m "Release notes"
+git push origin fw-v0.2.0
+```
+
+The [firmware release workflow](../.github/workflows/firmware-release.yml) then
+builds the firmware and creates a release with `commutator.uf2` attached.
