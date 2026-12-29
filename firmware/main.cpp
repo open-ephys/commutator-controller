@@ -14,7 +14,7 @@
 
 #include "AccelStepper.h"
 #include "cap1296.h"
-#include "eeprom.h"
+#include "device_config.h"
 #include "io.h"
 #include "is32fl3193.h"
 #include "ltc4425.h"
@@ -23,11 +23,9 @@
 
 // #define DEBUG
 #define FIRMWARE_VER "0.1.0"
-#define PART_NUMBER "OEPS-7758"
 
-// These values are pulled from sector of EEPROM persistent across flashes
-static char board_rev = '?';
-static double gear_ratio = 0.0;
+// Hardware configuration stored separately from the firmware
+static device_config_t device_config;
 
 #ifdef DEBUG
     uint16_t button_counter = 0;
@@ -79,11 +77,10 @@ typedef enum {
 
 static void print_report(context_t *ctx, int error){
     JsonDocument doc;
-    doc["part_number"] = PART_NUMBER;
-    char board_rev_str[2] = {board_rev, '\0'};
-    doc["board_rev"] = board_rev_str;
+    doc["part_number"] = device_config.part_number;
+    doc["board_rev"] = device_config.board_rev;
     doc["firmware"] = FIRMWARE_VER;
-    doc["gear_ratio"] = gear_ratio;
+    doc["gear_ratio"] = device_config.gear_ratio;
     doc["enable"] = ctx->enable;
     doc["led"] = ctx->led;
     doc["charge_current"] = ltc4425_charge_current();
@@ -302,7 +299,7 @@ static int process_serial_input(context_t *ctx)
 
 static void core1_entry()
 {
-    rotor_t rotor = {AccelStepper(AccelStepper::DRIVER, TMC2130_STEP, TMC2130_DIR), gear_ratio, 0.0};
+    rotor_t rotor = {AccelStepper(AccelStepper::DRIVER, TMC2130_STEP, TMC2130_DIR), device_config.gear_ratio, 0.0};
     rotor_cmd_t rotor_cmd;
     rotor_init(&rotor);
     static bool await_stop = false;
@@ -377,14 +374,10 @@ int main()
     if (!stdio_init_all())
         return EXIT_FAILURE;
 
-    // board_rev is purely informational (reported over serial/JSON) and has
-    // no effect on device behavior, so it's read but not validated. gear_ratio
-    // directly drives motor movement, so an invalid value gates ENABLE/TURN
-    // (see queue_add_cmd_blocking) instead of silently running a potential bad 
-    // value.
-    eeprom_read_board_rev(&board_rev);
-    ctx.config_valid = eeprom_read_gear_ratio(&gear_ratio) &&
-                        !std::isnan(gear_ratio) && gear_ratio > 0.0 && gear_ratio <= MAX_GEAR_RATIO;
+    // The motor cannot be enabled without a usable gear ratio
+    device_config_read(&device_config);
+    double gear_ratio = std::fabs(device_config.gear_ratio);
+    ctx.config_valid = gear_ratio > 0.0 && gear_ratio <= MAX_GEAR_RATIO;
 
     queue_init(&rotor_cmd_queue, sizeof(rotor_cmd_t), 32);
 

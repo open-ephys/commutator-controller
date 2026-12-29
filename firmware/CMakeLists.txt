@@ -71,7 +71,7 @@ target_sources(commutator PRIVATE
         tmc2130.cpp
         rotor.cpp
         cap1296.cpp
-        eeprom.cpp
+        device_config.cpp
         accelstepper/AccelStepper.cpp
         io.cpp
         )
