@@ -207,6 +207,17 @@ The result is `build/commutator.uf2`. If the build reports that the firmware
 could overlap the device configuration, delete the `build` directory and
 configure again.
 
+## Testing
+
+The tests of motion and message handling run on the development computer and
+need a C++ compiler for it, but not the Pico SDK:
+
+```
+cmake -S test -B build/test
+cmake --build build/test --config Release
+ctest --test-dir build/test -C Release --output-on-failure
+```
+
 ## Version
 
 The version comes from git: CMake runs
