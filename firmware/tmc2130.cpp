@@ -83,12 +83,14 @@ void tmc2130_init()
     // - HSTRT = 4
     // - HEND = 1
     // - CHM = 0 (SpreadCycle)
-    // - TBL = 2
+    // - TBL = 1 (24 clocks). Together with pwm_freq, this sets the lowest
+    //   current that SteathChop can regulate (Page 41), which is about 0.17A for
+    //   a 12V supply and 6.8 Ohm windings
     // - VSENSE = 1
     // - MRES = log2(256/USTEPS_PER_STEP)
-    // - INTPOL = 0
+    // - INTPOL = 1 (interpolate to 256 microsteps)
     uint32_t ustep_setting = (USTEPS_PER_STEP == 256 ? 0x00 : (int32_t)log2(256 / USTEPS_PER_STEP)) << 24 ;
-    tmc2130_write(REG_CHOPCONF, 0x000300C3 | ustep_setting);
+    tmc2130_write(REG_CHOPCONF, 0x100280C3 | ustep_setting);
 
     // Page 27: Current configuration
     // * RSENSE = 0.47 Ohms
@@ -103,8 +105,9 @@ void tmc2130_init()
     // freewheel = 0b00 (Normal)
     // pwm_symmetric = 0b0
     // pwm_autoscale = 0b1
-    // pwm_freq = 0b01 (38 kHz, see  Table 6.1, using internal clk)
-    tmc2130_write(REG_PWMCONF, 0x000501C8);
+    // pwm_freq = 0b10 (2/512 of the clock, 52 kHz with the nominal internal clk,
+    // see Table 6.1)
+    tmc2130_write(REG_PWMCONF, 0x000601C8);
 
     // Start in disabled state
     tmc2130_enable(false);
