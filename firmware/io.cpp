@@ -36,12 +36,6 @@ void io_init()
     gpio_init(TMC2130_CFG3_CS);
     gpio_set_dir(TMC2130_CFG3_CS, GPIO_OUT);
 
-    gpio_init(TMC2130_DIR);
-    gpio_set_dir(TMC2130_DIR, GPIO_OUT);
-
-    gpio_init(TMC2130_STEP);
-    gpio_set_dir(TMC2130_STEP, GPIO_OUT);
-
     gpio_init(TMC2130_CFG6_EN);
     gpio_set_outover(TMC2130_CFG6_EN, gpio_override::GPIO_OVERRIDE_INVERT);
     gpio_set_dir(TMC2130_CFG6_EN, GPIO_OUT);

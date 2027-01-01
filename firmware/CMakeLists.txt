@@ -96,13 +96,14 @@ target_link_libraries(commutator PRIVATE
     hardware_i2c
     hardware_spi
     hardware_flash
+    hardware_pio
+    hardware_clocks
     ArduinoJson)
 
 # Add the standard include files to the build
 target_include_directories(commutator PRIVATE
   ${CMAKE_CURRENT_LIST_DIR}
   ${CMAKE_CURRENT_LIST_DIR}/.. # for our common lwipopts or any other standard includes, if required
-   accelstepper
 )
 
 set(FIRMWARE_SOURCES
@@ -113,6 +114,8 @@ set(FIRMWARE_SOURCES
         is32fl3193.cpp
         tmc2130.cpp
         rotor.cpp
+        ramp.cpp
+        step_output.cpp
         cap1296.cpp
         device_config.cpp
         io.cpp
@@ -120,8 +123,9 @@ set(FIRMWARE_SOURCES
 
 target_sources(commutator PRIVATE
         ${FIRMWARE_SOURCES}
-        accelstepper/AccelStepper.cpp
         )
+
+pico_generate_pio_header(commutator ${CMAKE_CURRENT_LIST_DIR}/step_output.pio)
 
 # Enable warnings for this project's sources, but not for the SDK or libraries
 set_source_files_properties(${FIRMWARE_SOURCES} PROPERTIES

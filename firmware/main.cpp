@@ -371,7 +371,7 @@ static int process_serial_input(context_t *ctx)
 
 static void core1_entry()
 {
-    rotor_t rotor = {AccelStepper(AccelStepper::DRIVER, TMC2130_STEP, TMC2130_DIR), 0, 0, false};
+    rotor_t rotor;
     rotor_cmd_t rotor_cmd;
     rotor_init(&rotor);
 

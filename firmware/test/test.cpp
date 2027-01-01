@@ -1,11 +1,14 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <deque>
 #include <limits>
 #include <random>
 #include <string>
 
 #include "message.h"
 #include "motion.h"
+#include "ramp.h"
 #include "rotor.h"
 
 static int failures = 0;
@@ -19,36 +22,52 @@ static int failures = 0;
         } \
     } while (0)
 
-// Simulated clock and motor
-static uint64_t now_us = 0;
+// Simulated clock, step output, and motor
+struct queued_step_t { int direction; double interval; };
+static double now_us = 0;
+static double next_step_us = 0;
+static std::deque<queued_step_t> step_queue;
 static int64_t motor_steps = 0;
 static int steps_while_released = 0;
 static int driver_inits = 0;
-static bool direction = false;
-static bool step_level = false;
 static bool energized = false;
 
-uint64_t get_absolute_time() { return now_us; }
-uint64_t to_us_since_boot(uint64_t time) { return time; }
-void sleep_us(uint64_t us) { now_us += us; }
-void gpio_init(uint) {}
-void gpio_set_dir(uint, bool) {}
+static void advance(double us)
+{
+    now_us += us;
+    while (!step_queue.empty() && next_step_us <= now_us)
+    {
+        motor_steps += step_queue.front().direction;
+        if (!energized) steps_while_released++;
+        next_step_us += step_queue.front().interval * 1e6;
+        step_queue.pop_front();
+    }
+}
+
+void step_output_init() { step_queue.clear(); }
+
+void step_output_push(int direction, float interval)
+{
+    CHECK(step_queue.size() < STEP_OUTPUT_QUEUE_LENGTH);
+    if (step_queue.empty())
+        next_step_us = std::max(next_step_us, now_us);
+    step_queue.push_back({direction, interval});
+}
+
+unsigned int step_output_pending() { return (unsigned int)step_queue.size(); }
+
+unsigned int step_output_abort()
+{
+    unsigned int discarded = step_output_pending();
+    step_queue.clear();
+    next_step_us = now_us;
+    return discarded;
+}
 
 void gpio_put(uint pin, bool value)
 {
-    if (pin == TMC2130_DIR)
-        direction = value;
-    else if (pin == TMC2130_CFG6_EN)
+    if (pin == TMC2130_CFG6_EN)
         energized = value;
-    else if (pin == TMC2130_STEP)
-    {
-        if (value && !step_level)
-        {
-            motor_steps += direction ? 1 : -1;
-            if (!energized) steps_while_released++;
-        }
-        step_level = value;
-    }
 }
 
 void tmc2130_init()
@@ -60,15 +79,15 @@ void tmc2130_init()
 static rotor_t make_rotor()
 {
     motor_steps = 0;
-    rotor_t rotor = {AccelStepper(AccelStepper::DRIVER, TMC2130_STEP, TMC2130_DIR), 0, 0, false};
+    rotor_t rotor;
     rotor_init(&rotor);
     rotor_enable(&rotor, true);
     return rotor;
 }
 
-static void run_for(rotor_t *rotor, uint64_t us)
+static void run_for(rotor_t *rotor, double us)
 {
-    for (uint64_t end = now_us + us; now_us < end; now_us += 5)
+    for (double end = now_us + us; now_us < end; advance(20))
         rotor_run(rotor);
 }
 
@@ -77,7 +96,7 @@ static void run_until_stopped(rotor_t *rotor)
     while (rotor_is_running(rotor))
     {
         rotor_run(rotor);
-        now_us += 5;
+        advance(20);
     }
 }
 
@@ -191,6 +210,89 @@ static void test_dropped_positions()
     CHECK(motor_steps == std::llround(position * 25600));
 }
 
+// Generate steps until the ramp is at rest, and check its speed and acceleration.
+// Returns the duration in seconds.
+static double finish_ramp(ramp_t *ramp)
+{
+    double duration = 0.0;
+    double last_speed = 0.0;
+    double last_interval = 0.0;
+    ramp_step_t step;
+    while (ramp_next(ramp, &step))
+    {
+        double speed = step.direction / (double)step.interval;
+        CHECK(std::fabs(speed) <= ramp->max_speed * 1.00001);
+        bool at_rest = ramp->direction == 0;
+        if (last_interval > 0.0 && !at_rest)
+        {
+            // The speed between two steps is reached half way between them
+            double max_change = ramp->acceleration * (step.interval + last_interval) / 2;
+            double rounding = 1e-6 * ramp->max_speed;
+            CHECK(std::fabs(speed - last_speed) <= max_change + rounding);
+        }
+        last_speed = speed;
+        last_interval = at_rest ? 0.0 : step.interval; // The ramp travels half a step before it rests
+        duration += step.interval;
+    }
+    CHECK(ramp->position == ramp->target);
+    return duration;
+}
+
+static void test_ramp()
+{
+    const float max_speed = 20000.0f;
+    const float acceleration = 20000.0f;
+    ramp_t ramp;
+    ramp_step_t step;
+
+    // Nothing to do
+    ramp_init(&ramp, max_speed, acceleration);
+    CHECK(!ramp_next(&ramp, &step));
+
+    // Moves of any length take the time that the speed and acceleration allow
+    for (int64_t steps : {1, 2, 3, 10, 1000, 19999, 20000, 20001, 100000})
+    {
+        for (int direction : {1, -1})
+        {
+            ramp_reset(&ramp, 0);
+            ramp.target = direction * steps;
+            double duration = finish_ramp(&ramp);
+            double expected = steps < max_speed * max_speed / acceleration
+                                  ? 2 * std::sqrt(steps / acceleration)
+                                  : steps / max_speed + max_speed / acceleration;
+            // The duration does not include the time before the first step. The
+            // speed is constant between the two middle steps of an even number.
+            double excess = duration + 1 / std::sqrt(acceleration) - expected;
+            CHECK(excess > -1e-5 * expected && excess < 0.2 / std::sqrt(acceleration));
+        }
+    }
+
+    // Every interval at the maximum speed is the same
+    ramp_reset(&ramp, 0);
+    ramp.target = 1000000;
+    for (int i = 0; i < 20000; i++) ramp_next(&ramp, &step);
+    for (int i = 0; i < 20000; i++)
+        CHECK(ramp_next(&ramp, &step) && std::fabs(step.interval * max_speed - 1) < 1e-6);
+
+    // Stop from full speed in the shortest distance
+    int64_t start = ramp.position;
+    ramp_stop(&ramp);
+    finish_ramp(&ramp);
+    CHECK(std::llabs(ramp.position - start - 10000) <= 2);
+
+    // Change the target and acceleration at random times
+    std::mt19937 random(2);
+    for (int i = 0; i < 2000; i++)
+    {
+        ramp.target = ramp.position + (int64_t)(random() % 20001) - 10000;
+        for (unsigned int n = random() % 3000; n > 0; n--) ramp_next(&ramp, &step);
+        if (i % 10 == 0) ramp_set_acceleration(&ramp, acceleration * (1 + random() % 2));
+        if (i % 50 == 0) ramp_stop(&ramp);
+        if (i % 7 == 0) finish_ramp(&ramp);
+    }
+    finish_ramp(&ramp);
+}
+
 static void test_rotor()
 {
     rotor_t rotor = make_rotor();
@@ -204,7 +306,7 @@ static void test_rotor()
     CHECK(rotor_is_running(&rotor));
     run_until_stopped(&rotor);
     CHECK(motor_steps > start && motor_steps - start < 6000);
-    CHECK(rotor_position(&rotor) == motor_steps && rotor.target == motor_steps);
+    CHECK(rotor_position(&rotor) == motor_steps && rotor.ramp.target == motor_steps);
 
     // Reverse while running
     int64_t end = motor_steps;
@@ -228,13 +330,27 @@ static void test_rotor()
     run_for(&rotor, 100000);
     CHECK(motor_steps == released && rotor_position(&rotor) == released);
 
+    // The position is correct whenever the motor is released, including when it
+    // is reversing
+    for (int i = 0; i < 300; i++)
+    {
+        rotor_enable(&rotor, true);
+        rotor_move_to(&rotor, motor_steps + 5000);
+        run_for(&rotor, 200000 + 731 * i);
+        rotor_move_to(&rotor, motor_steps - 5000);
+        run_for(&rotor, 977 * i);
+        rotor_enable(&rotor, false);
+        CHECK(rotor_position(&rotor) == motor_steps && !rotor_is_running(&rotor));
+    }
+    inits = driver_inits;
+
     // Settings are written again when the motor is energized
     rotor_enable(&rotor, true);
     CHECK(energized && driver_inits == inits + 1 && !rotor_is_running(&rotor));
 
     // Positions beyond 32 bits
     int64_t far = 5000000000LL;
-    rotor.origin = rotor.target = far;
+    ramp_reset(&rotor.ramp, far);
     motor_steps = far;
     rotor_move_to(&rotor, far + 12345);
     run_until_stopped(&rotor);
@@ -248,6 +364,7 @@ int main()
 {
     test_messages();
     test_motion();
+    test_ramp();
     test_small_turns("{turn:0.0001}", 0.0001, 25600);
     test_small_turns("{turn:-0.00013}", -0.00013, -66304);
     test_dropped_positions();

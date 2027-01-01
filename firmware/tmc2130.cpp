@@ -72,8 +72,6 @@ static uint32_t tmc2130_read(uint8_t reg)
 void tmc2130_init()
 {
     gpio_put(TMC2130_CFG3_CS, 1);
-    gpio_put(TMC2130_DIR, 0);
-    gpio_put(TMC2130_STEP, 0);
 
     // Page 25: General Configuration
     // - en_pwm_mode = 0b1 (enable SteathChop)
