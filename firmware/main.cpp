@@ -1,11 +1,9 @@
 #include <ArduinoJson.h>
 #include <climits>
 #include <cmath>
-#include <ios>
-#include <iostream>
 #include <stdio.h>
+#include <string>
 #include <tusb.h>
-#include <istream>
 
 #include "hardware/gpio.h"
 #include "pico/multicore.h"
@@ -102,6 +100,13 @@ static rotor_state_t rotor_get_state()
     return rotor_execute({.tag = rotor_cmd_tag::GET_STATE, .value = {}});
 }
 
+static void print_json(const JsonDocument &doc)
+{
+    std::string text;
+    serializeJson(doc, text);
+    puts(text.c_str());
+}
+
 static void print_report(context_t *ctx, int error){
     double position = motion_position(&ctx->motion, rotor_get_state().position);
 
@@ -120,8 +125,7 @@ static void print_report(context_t *ctx, int error){
     doc["referenced"] = ctx->motion.referenced;
     doc["position_lost"] = ctx->motion.position_lost;
     doc["error"] = error;
-    serializeJson(doc, std::cout);
-    std::cout << std::endl;
+    print_json(doc);
 }
 
 static void print_reply(const std::string &id, int error)
@@ -130,8 +134,7 @@ static void print_reply(const std::string &id, int error)
     doc["id"] = serialized(id);
     doc["accepted"] = error == ERROR_SUCCESS;
     doc["error"] = error;
-    serializeJson(doc, std::cout);
-    std::cout << std::endl;
+    print_json(doc);
 }
 
 static inline bool remote_motor_control_available(const context_t *ctx)
