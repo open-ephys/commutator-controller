@@ -1,0 +1,58 @@
+# Builds and releases the firmware when a fw-vMAJOR.MINOR.PATCH tag is pushed.
+# See firmware/README.md.
+
+name: Firmware release
+
+on:
+  push:
+    tags:
+      - 'fw-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # git describe needs the history and the tags
+          submodules: true
+
+      - name: Install the Arm GNU toolchain 13.2.Rel1
+        run: |
+          name=arm-gnu-toolchain-13.2.rel1-x86_64-arm-none-eabi
+          curl -fsSL "https://developer.arm.com/-/media/Files/downloads/gnu/13.2.rel1/binrel/$name.tar.xz" \
+            | tar -xJ -C "$RUNNER_TEMP"
+          dir=$(find "$RUNNER_TEMP" -maxdepth 1 -type d -iname "$name")
+          echo "PICO_TOOLCHAIN_PATH=$dir" >> "$GITHUB_ENV"
+
+      - name: Get the Pico SDK 2.1.0
+        run: |
+          git clone --depth 1 --branch 2.1.0 https://github.com/raspberrypi/pico-sdk.git "$RUNNER_TEMP/pico-sdk"
+          git -C "$RUNNER_TEMP/pico-sdk" submodule update --init --depth 1
+          echo "PICO_SDK_PATH=$RUNNER_TEMP/pico-sdk" >> "$GITHUB_ENV"
+
+      - name: Build the firmware
+        run: |
+          cmake -S firmware -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/build" --parallel
+
+      - name: Check that the version matches the tag
+        run: |
+          version=$(cat "$RUNNER_TEMP/build/firmware-version.txt")
+          if [ "$version" != "${GITHUB_REF_NAME#fw-v}" ]; then
+            echo "::error::The firmware version is $version, which does not match the tag $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/build/commutator.uf2" \
+            --title "Firmware v${GITHUB_REF_NAME#fw-v}" \
+            --notes-from-tag \
+            --verify-tag
