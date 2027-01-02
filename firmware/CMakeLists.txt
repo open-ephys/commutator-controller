@@ -61,31 +61,19 @@ if(GIT_FOUND)
         endif()
     endif()
 
-    # CMake reads git only when it configures. Configure again when HEAD or
-    # the current branch moves, so a new commit or checkout updates the
-    # version. A new tag or uncommitted changes still need a manual configure.
+    # CMake reads git only when it configures. Configure again when the log of
+    # HEAD changes, so a new commit or checkout updates the version. A new tag
+    # or uncommitted changes still need a manual configure.
     execute_process(
-        COMMAND ${GIT_EXECUTABLE} rev-parse --symbolic-full-name HEAD
+        COMMAND ${GIT_EXECUTABLE} rev-parse --git-path logs/HEAD
         WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
-        OUTPUT_VARIABLE git_branch
+        OUTPUT_VARIABLE git_file
         OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_QUIET)
-    set(git_refs HEAD)
-    if(git_branch MATCHES "^refs/")
-        list(APPEND git_refs ${git_branch})
+    get_filename_component(git_file "${git_file}" ABSOLUTE BASE_DIR ${CMAKE_CURRENT_LIST_DIR})
+    if(EXISTS "${git_file}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${git_file}")
     endif()
-    foreach(ref ${git_refs})
-        execute_process(
-            COMMAND ${GIT_EXECUTABLE} rev-parse --git-path ${ref}
-            WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
-            OUTPUT_VARIABLE git_file
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-            ERROR_QUIET)
-        get_filename_component(git_file "${git_file}" ABSOLUTE BASE_DIR ${CMAKE_CURRENT_LIST_DIR})
-        if(EXISTS "${git_file}")
-            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${git_file}")
-        endif()
-    endforeach()
 endif()
 message(STATUS "Firmware version: ${FIRMWARE_VERSION}")
 file(WRITE ${CMAKE_BINARY_DIR}/firmware-version.txt "${FIRMWARE_VERSION}")
