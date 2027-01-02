@@ -11,13 +11,12 @@ add_executable(commutator_test
         test.cpp
         ${FIRMWARE_DIR}/message.cpp
         ${FIRMWARE_DIR}/motion.cpp
-        ${FIRMWARE_DIR}/rotor.cpp
-        ${FIRMWARE_DIR}/accelstepper/AccelStepper.cpp)
+        ${FIRMWARE_DIR}/ramp.cpp
+        ${FIRMWARE_DIR}/rotor.cpp)
 
 target_include_directories(commutator_test PRIVATE
         stub
         ${FIRMWARE_DIR}
-        ${FIRMWARE_DIR}/accelstepper
         ${FIRMWARE_DIR}/arduinojson/src)
 
 enable_testing()

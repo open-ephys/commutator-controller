@@ -1,35 +1,34 @@
 #include "rotor.h"
 
-#include <algorithm>
-
-#define MAX_SPEED_SPS (USTEPS_PER_REV * SPEED_RPM / 60.0L)
-#define MAX_ACCEL_SPSS (USTEPS_PER_REV * ACCEL_RPMM / 60.0L)
+#define MAX_SPEED_SPS (USTEPS_PER_REV * SPEED_RPM / 60.0f)
+#define MAX_ACCEL_SPSS (USTEPS_PER_REV * ACCEL_RPMM / 60.0f)
 #define MAX_ACCEL_SPSS_BUTTON (2 * MAX_ACCEL_SPSS)
 
-// AccelStepper counts steps with 32 bits. Longer moves are made in parts.
-#define MAX_MOVE_STEPS ((int64_t)1 << 30)
+// Steps are added to the queue until they last this long, in seconds, or until the
+// queue is full. A new target only affects steps that are not in the queue yet, so
+// this keeps the response fast at low speed.
+#define QUEUE_TIME 1e-3f
 
-static void update_motor_target(rotor_t *rotor)
+static const ramp_step_t &queued_step(const rotor_t *rotor, uint32_t age)
 {
-    int64_t steps = std::clamp(rotor->target - rotor->origin, -MAX_MOVE_STEPS, MAX_MOVE_STEPS);
-    rotor->motor.moveTo((long)steps);
+    return rotor->queue[(rotor->queue_end - 1 - age) % STEP_OUTPUT_QUEUE_LENGTH];
 }
 
-// Move the origin to the present position. This ends any motion immediately.
-static void rebase(rotor_t *rotor)
+// Position before the most recent steps
+static int64_t position_before(const rotor_t *rotor, unsigned int steps)
 {
-    rotor->origin += rotor->motor.currentPosition();
-    rotor->motor.setCurrentPosition(0);
+    int64_t position = rotor->ramp.position;
+    for (unsigned int i = 0; i < steps; i++)
+        position -= queued_step(rotor, i).direction;
+    return position;
 }
 
 void rotor_init(rotor_t *rotor)
 {
+    *rotor = {};
+    ramp_init(&rotor->ramp, MAX_SPEED_SPS, MAX_ACCEL_SPSS);
+    step_output_init();
     tmc2130_init();
-
-    // Stepper motor configuration
-    rotor->motor.setMaxSpeed(MAX_SPEED_SPS);
-    rotor->motor.setAcceleration(MAX_ACCEL_SPSS);
-    rotor->motor.setMinPulseWidth(2);
 }
 
 void rotor_enable(rotor_t *rotor, bool enable)
@@ -45,8 +44,7 @@ void rotor_enable(rotor_t *rotor, bool enable)
     }
     else
     {
-        rebase(rotor);
-        rotor->target = rotor->origin;
+        ramp_reset(&rotor->ramp, position_before(rotor, step_output_abort()));
     }
 
     tmc2130_enable(enable);
@@ -55,47 +53,50 @@ void rotor_enable(rotor_t *rotor, bool enable)
 
 void rotor_move_to(rotor_t *rotor, int64_t target)
 {
-    rotor->target = target;
-    update_motor_target(rotor);
+    rotor->ramp.target = target;
 }
 
 void rotor_stop(rotor_t *rotor)
 {
-    if (rotor_is_running(rotor))
-    {
-        rotor->motor.stop();
-        rotor->target = rotor->origin + rotor->motor.targetPosition();
-    }
+    ramp_stop(&rotor->ramp);
 }
 
 void rotor_run(rotor_t *rotor)
 {
-    if (rotor->motor.run())
+    unsigned int pending = step_output_pending();
+    if (pending == STEP_OUTPUT_QUEUE_LENGTH)
         return;
 
-    if (rotor->motor.currentPosition() != 0)
-        rebase(rotor);
+    float queued_time = 0.0f;
+    for (unsigned int i = 0; i < pending; i++)
+        queued_time += queued_step(rotor, i).interval;
+    if (queued_time >= QUEUE_TIME)
+        return;
 
-    if (rotor->target != rotor->origin)
-        update_motor_target(rotor);
+    ramp_step_t step;
+    if (ramp_next(&rotor->ramp, &step))
+    {
+        rotor->queue[rotor->queue_end++ % STEP_OUTPUT_QUEUE_LENGTH] = step;
+        step_output_push(step.direction, step.interval);
+    }
 }
 
-int64_t rotor_position(rotor_t *rotor)
+int64_t rotor_position(const rotor_t *rotor)
 {
-    return rotor->origin + rotor->motor.currentPosition();
+    return position_before(rotor, step_output_pending());
 }
 
-bool rotor_is_running(rotor_t *rotor)
+bool rotor_is_running(const rotor_t *rotor)
 {
-    return rotor->motor.speed() != 0.0f || rotor_position(rotor) != rotor->target;
+    return rotor->ramp.direction != 0 || rotor->ramp.position != rotor->ramp.target || step_output_pending() != 0;
 }
 
 void rotor_set_fast_accel(rotor_t *rotor)
 {
-    rotor->motor.setAcceleration(MAX_ACCEL_SPSS_BUTTON);
+    ramp_set_acceleration(&rotor->ramp, MAX_ACCEL_SPSS_BUTTON);
 }
 
 void rotor_set_nominal_accel(rotor_t *rotor)
 {
-    rotor->motor.setAcceleration(MAX_ACCEL_SPSS);
+    ramp_set_acceleration(&rotor->ramp, MAX_ACCEL_SPSS);
 }
